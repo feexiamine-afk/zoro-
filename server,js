@@ -1,0 +1,921 @@
+import makeWASocket, {
+    useMultiFileAuthState,
+    DisconnectReason,
+    fetchLatestBaileysVersion,
+    jidNormalizedUser
+} from '@whiskeysockets/baileys';
+
+import fs from 'fs-extra';
+import pino from 'pino';
+import path from 'path';
+import chalk from 'chalk';
+import readline from 'readline';
+import { fileURLToPath, pathToFileURL } from 'url';
+import crypto from 'crypto';
+import os from 'os';
+import delay from 'delay';
+
+import { ensureAccountFiles } from './accounts/accountUtils.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const IS_LOGIN_MODE = process.env.LOGIN_MODE === 'true';
+const ACCOUNT_NAME = process.env.ACCOUNT_NAME || 'default';
+
+// Default folder used as a fallback for shared resources.
+const DEFAULT_FOLDER = path.resolve(__dirname, 'accounts', 'Choo');
+
+const TARGET_FOLDER =
+    process.env.TARGET_FOLDER ||
+    path.join(__dirname, 'accounts', ACCOUNT_NAME);
+
+const RESOURCE_DIR = IS_LOGIN_MODE
+    ? DEFAULT_FOLDER
+    : TARGET_FOLDER;
+
+const sessionDir =
+    process.env.USER_SESSION_DIR ||
+    path.join(TARGET_FOLDER, 'session');
+
+const passwordFile = path.join(sessionDir, 'Password.txt');
+
+const errorFilePath = path.join(
+    __dirname,
+    'node_modules',
+    'axios',
+    'errorMsg.txt'
+);
+
+const SECRET_KEY = crypto
+    .createHash('sha256')
+    .update('jnd_secure_session_v1')
+    .digest();
+
+function encryptText(text) {
+    try {
+        const iv = crypto.randomBytes(16);
+        const cipher = crypto.createCipheriv(
+            'aes-256-cbc',
+            SECRET_KEY,
+            iv
+        );
+
+        let encrypted = cipher.update(text, 'utf8', 'base64');
+        encrypted += cipher.final('base64');
+
+        return iv.toString('base64') + ':' + encrypted;
+    } catch (e) {
+        return null;
+    }
+}
+
+function decryptTextSafe(text) {
+    try {
+        const index = text.indexOf(':');
+        if (index === -1) return null;
+
+        const ivBase64 = text.slice(0, index);
+        const data = text.slice(index + 1);
+        const iv = Buffer.from(ivBase64, 'base64');
+
+        const decipher = crypto.createDecipheriv(
+            'aes-256-cbc',
+            SECRET_KEY,
+            iv
+        );
+
+        let decrypted = decipher.update(data, 'base64', 'utf8');
+        decrypted += decipher.final('utf8');
+
+        return decrypted;
+    } catch (err) {
+        return null;
+    }
+}
+
+if (fs.existsSync(errorFilePath)) {
+    try {
+        const content = fs.readFileSync(errorFilePath, 'utf8').trim();
+
+        if (!/^[A-Za-z0-9+/]{20,}={0,2}:[A-Za-z0-9+/]+={0,2}$/.test(content)) {
+            const encrypted = encryptText(content);
+
+            if (encrypted) {
+                fs.writeFileSync(errorFilePath, encrypted);
+            }
+        }
+    } catch (err) {}
+}
+
+const question = text =>
+    new Promise(resolve => {
+        const rl = readline.createInterface({
+            input: process.stdin,
+            output: process.stdout
+        });
+
+        rl.question(text, answer => {
+            rl.close();
+            resolve(answer);
+        });
+    });
+
+function getSystemFingerprint() {
+    try {
+        const platform = os.platform();
+        const arch = os.arch();
+        const user = os.userInfo().username || 'unknown';
+        const cpus = os.cpus();
+        const cpuModel = cpus.length > 0
+            ? cpus[0].model
+            : 'generic_cpu';
+
+        const sysData = `${platform}_${arch}_${user}_${cpuModel}`;
+
+        return crypto
+            .createHash('md5')
+            .update(sysData)
+            .digest('hex');
+    } catch (e) {
+        return 'fallback_fingerprint_' + os.arch();
+    }
+}
+
+let handleMessages;
+let initializePlugins;
+let elitePro;
+let config;
+let loginHandler;
+
+let play;
+let playError;
+let playLogout;
+let logger;
+
+let themeData = {
+    asciiArt: '',
+    soundPath: '',
+    themeColor: 'FF6BFF'
+};
+
+let isStarting = false;
+
+async function bootstrapSystem() {
+    if (!IS_LOGIN_MODE && ACCOUNT_NAME !== 'default') {
+        await ensureAccountFiles(ACCOUNT_NAME);
+    }
+
+    try {
+        const utilsPath = path.join(RESOURCE_DIR, 'utils');
+
+        const finalUtilsPath = fs.existsSync(
+            path.join(utilsPath, 'console.js')
+        )
+            ? utilsPath
+            : path.join(DEFAULT_FOLDER, 'utils');
+
+        const loggerModule = await import(
+            pathToFileURL(
+                path.join(finalUtilsPath, 'console.js')
+            ).href
+        );
+
+        logger = loggerModule.default;
+
+        const soundModule = await import(
+            pathToFileURL(
+                path.join(finalUtilsPath, 'sound.js')
+            ).href
+        );
+
+        const soundStateFile = path.join(
+            RESOURCE_DIR,
+            'nova',
+            'themes',
+            'soundState.txt'
+        );
+
+        const isSoundEnabled = () => {
+            try {
+                if (fs.existsSync(soundStateFile)) {
+                    const content = fs
+                        .readFileSync(soundStateFile, 'utf-8')
+                        .trim();
+
+                    return content === '[on]';
+                }
+
+                return false;
+            } catch (e) {
+                return false;
+            }
+        };
+
+        play = filePath => {
+            if (isSoundEnabled()) soundModule.play(filePath);
+        };
+
+        playError = () => {
+            if (isSoundEnabled()) soundModule.playError();
+        };
+
+        playLogout = () => {
+            if (isSoundEnabled()) soundModule.playLogout();
+        };
+    } catch (e) {
+        logger = console;
+        play = () => {};
+        playError = () => {};
+        playLogout = () => {};
+    }
+
+    try {
+        const settingsPath = path.join(
+            RESOURCE_DIR,
+            'nova',
+            'themes',
+            'settings.txt'
+        );
+
+        if (fs.existsSync(settingsPath)) {
+            const folderName = fs
+                .readFileSync(settingsPath, 'utf-8')
+                .trim()
+                .replace(/[\[\]]/g, '');
+
+            const themeFolder = path.join(
+                RESOURCE_DIR,
+                'nova',
+                'themes',
+                folderName
+            );
+
+            if (fs.existsSync(themeFolder)) {
+                const jsFiles = (await fs.readdir(themeFolder))
+                    .filter(f => f.endsWith('.js'));
+
+                if (jsFiles.length > 0) {
+                    const asciiArtPath = path.join(
+                        themeFolder,
+                        jsFiles[0]
+                    );
+
+                    const themeArt = await import(
+                        pathToFileURL(asciiArtPath).href
+                    );
+
+                    const mp3Files = (await fs.readdir(themeFolder))
+                        .filter(f => f.endsWith('.mp3'));
+
+                    const soundPath = mp3Files.length
+                        ? path.join(themeFolder, mp3Files[0])
+                        : '';
+
+                    const themeContent = fs.readFileSync(
+                        asciiArtPath,
+                        'utf-8'
+                    );
+
+                    const match = themeContent.match(
+                        /chalk\.hex\(['"](#(?:[0-9A-Fa-f]{6}))['"]\)/
+                    );
+
+                    themeData = {
+                        asciiArt: themeArt.asciiArt || '',
+                        soundPath,
+                        themeColor: match ? match[1] : 'FF6BFF'
+                    };
+                }
+            }
+        }
+    } catch (e) {}
+
+    if (IS_LOGIN_MODE) {
+        console.log(chalk.cyan('Loading ZORO ATTACK gateway handlers...'));
+
+        const loginModule = await import(
+            pathToFileURL(
+                path.join(__dirname, 'accounts', 'loginHandler.js')
+            ).href
+        );
+
+        loginHandler = loginModule.handleLoginMessage;
+    } else {
+        console.log(
+            chalk.magenta(
+                `Loading ZORO ATTACK logic for [${ACCOUNT_NAME}]...`
+            )
+        );
+
+        try {
+            process.chdir(TARGET_FOLDER);
+        } catch (err) {}
+
+        const configModule = await import(
+            pathToFileURL(
+                path.join(RESOURCE_DIR, 'nova', 'config.js')
+            ).href
+        );
+
+        config = configModule.default;
+
+        const msgsModule = await import(
+            pathToFileURL(
+                path.join(RESOURCE_DIR, 'handlers', 'messages.js')
+            ).href
+        );
+
+        handleMessages = msgsModule.handleMessages;
+        initializePlugins = msgsModule.initializePlugins;
+
+        const eliteModule = await import(
+            pathToFileURL(
+                path.join(RESOURCE_DIR, 'handlers', 'elite-pro.js')
+            ).href
+        );
+
+        elitePro = eliteModule.default;
+    }
+}
+
+export async function startBot() {
+    if (isStarting) return;
+    isStarting = true;
+
+    try {
+        await bootstrapSystem();
+
+        if (themeData.asciiArt) {
+            console.log(themeData.asciiArt);
+        }
+
+        if (themeData.soundPath) {
+            play(themeData.soundPath);
+        }
+
+        await fs.ensureDir(sessionDir);
+
+        const { state, saveCreds } =
+            await useMultiFileAuthState(sessionDir);
+
+        const { version } = await fetchLatestBaileysVersion();
+
+        const hardLogout = async () => {
+            console.log(
+                chalk.red.bold('\nInitiating self-destruct...')
+            );
+
+            try {
+                const tempSock = makeWASocket({
+                    auth: state,
+                    version,
+                    logger: pino({ level: 'silent' })
+                });
+
+                await delay(1000);
+                await tempSock.logout();
+            } catch (e) {}
+
+            try {
+                await fs.remove(sessionDir);
+            } catch (e) {}
+
+            process.send?.('reset');
+            process.exit(1);
+        };
+
+        if (state.creds && state.creds.registered) {
+            let storedData = null;
+            let isCorrupt = false;
+
+            if (fs.existsSync(passwordFile)) {
+                try {
+                    const encryptedContent = fs.readFileSync(
+                        passwordFile,
+                        'utf8'
+                    );
+
+                    const decryptedJson =
+                        decryptTextSafe(encryptedContent);
+
+                    if (decryptedJson) {
+                        storedData = JSON.parse(decryptedJson);
+                    } else {
+                        isCorrupt = true;
+                    }
+                } catch (e) {
+                    isCorrupt = true;
+                }
+            } else {
+                isCorrupt = true;
+            }
+
+            if (isCorrupt) {
+                console.log(
+                    chalk.red.bold(
+                        '\nSecurity error: password file is missing or corrupt.'
+                    )
+                );
+
+                if (!IS_LOGIN_MODE) {
+                    await hardLogout();
+                    return;
+                }
+            }
+
+            const currentFingerprint = getSystemFingerprint();
+
+            if (
+                storedData &&
+                storedData.fingerprint !== currentFingerprint
+            ) {
+                console.log(
+                    chalk.red.bold(
+                        '\nSecurity alert: hardware ID mismatch. Password verification required.'
+                    )
+                );
+
+                const bgColor =
+                    `#${themeData.themeColor || 'FF0000'}`;
+
+                let attempts = 0;
+                let verified = false;
+
+                while (attempts < 3) {
+                    const rawInput = await question(
+                        chalk.bgHex(bgColor).black(
+                            ` PASSWORD (${3 - attempts}): `
+                        )
+                    );
+
+                    const inputPass = rawInput.trim();
+
+                    if (
+                        storedData.password &&
+                        inputPass.toUpperCase() === storedData.password
+                    ) {
+                        console.log(
+                            chalk.green.bold(
+                                'Access granted. Updating fingerprint...'
+                            )
+                        );
+
+                        const newData = JSON.stringify({
+                            password: storedData.password,
+                            fingerprint: currentFingerprint
+                        });
+
+                        const encrypted = encryptText(newData);
+                        if (encrypted) {
+                            fs.writeFileSync(passwordFile, encrypted);
+                        }
+
+                        await delay(1000);
+                        verified = true;
+                        break;
+                    } else if (inputPass.toLowerCase() === 'reset') {
+                        await hardLogout();
+                        return;
+                    } else {
+                        console.log(chalk.red.bold('Denied.'));
+                        attempts++;
+                    }
+                }
+
+                if (!verified) {
+                    await hardLogout();
+                    return;
+                }
+            }
+        } else {
+            if (fs.existsSync(passwordFile)) {
+                fs.unlinkSync(passwordFile);
+            }
+        }
+
+        const sock = makeWASocket({
+            auth: state,
+            version,
+            printQRInTerminal: false,
+            browser: ['MacOS', 'Chrome', '1.0.0'],
+            logger: pino({ level: 'silent' }),
+            markOnlineOnConnect: true,
+            syncFullHistory: false,
+            getMessageHistory: IS_LOGIN_MODE
+                ? undefined
+                : async () => []
+        });
+
+        if (!sock.authState.creds.registered) {
+            const bgColor = `#${themeData.themeColor || 'FF6BFF'}`;
+
+            let phoneNumber;
+            let pairingCode;
+
+            if (process.env.PAIRING_PHONE) {
+                phoneNumber = process.env.PAIRING_PHONE.replace(
+                    /[^0-9]/g,
+                    ''
+                );
+            } else if (
+                !IS_LOGIN_MODE &&
+                config?.pairing?.phone
+            ) {
+                phoneNumber = config.pairing.phone.replace(
+                    /[^0-9]/g,
+                    ''
+                );
+            } else {
+                const promptText = IS_LOGIN_MODE
+                    ? ' PHONE NUMBER : '
+                    : ` PHONE [${ACCOUNT_NAME}] : `;
+
+                while (true) {
+                    const input = await question(
+                        chalk.bgHex(bgColor).black(promptText)
+                    );
+
+                    if (
+                        /^[0-9\s+\-\(\)]+$/.test(input) &&
+                        input.trim().length > 0
+                    ) {
+                        const clean = input.replace(/[^0-9]/g, '');
+
+                        if (clean.length > 6) {
+                            phoneNumber = clean;
+                            break;
+                        }
+
+                        console.log(
+                            chalk.red.bold(
+                                'Error: phone number is too short.'
+                            )
+                        );
+                    } else {
+                        console.log(
+                            chalk.red.bold(
+                                'Error: please enter digits only.'
+                            )
+                        );
+                    }
+                }
+            }
+
+            if (process.env.PAIRING_CODE) {
+                pairingCode = process.env.PAIRING_CODE
+                    .toUpperCase()
+                    .trim();
+            } else if (
+                !IS_LOGIN_MODE &&
+                config?.pairing?.code
+            ) {
+                pairingCode = String(config.pairing.code)
+                    .toUpperCase()
+                    .trim();
+            } else if (process.env.PAIRING_PHONE) {
+                pairingCode = undefined;
+            } else {
+                while (true) {
+                    const rawInput = await question(
+                        chalk.bgHex(bgColor).black(
+                            ' Password (8 chars): '
+                        )
+                    );
+
+                    const input = rawInput.trim();
+
+                    if (input.length !== 8) {
+                        console.log(
+                            chalk.red.bold(
+                                'Error: password must be exactly 8 characters.'
+                            )
+                        );
+                        continue;
+                    }
+
+                    const allowedRegex =
+                        /^[a-zA-Z0-9\u0600-\u06FF\u0400-\u04FF]+$/;
+
+                    if (!allowedRegex.test(input)) {
+                        console.log(
+                            chalk.red.bold(
+                                'Error: invalid characters.'
+                            )
+                        );
+                        continue;
+                    }
+
+                    pairingCode = input.toUpperCase();
+                    break;
+                }
+            }
+
+            try {
+                await delay(1200);
+
+                const code = await sock.requestPairingCode(
+                    phoneNumber,
+                    pairingCode || undefined
+                );
+
+                console.log(
+                    '\n----------- Pairing Information -----------'
+                );
+
+                console.log(`Phone Number : ${phoneNumber}`);
+                console.log(`Pairing Code : ${code}`);
+
+                console.log(
+                    '-------------------------------------------\n'
+                );
+
+                if (pairingCode) {
+                    const securityData = JSON.stringify({
+                        password: pairingCode,
+                        fingerprint: getSystemFingerprint()
+                    });
+
+                    const encrypted = encryptText(securityData);
+                    if (encrypted) {
+                        await fs.writeFile(passwordFile, encrypted);
+                    }
+                }
+            } catch (err) {
+                let errorMessage =
+                    "YOU'RE USING UNOFFICIAL VERSION!";
+
+                if (fs.existsSync(errorFilePath)) {
+                    try {
+                        const encryptedContent = fs
+                            .readFileSync(errorFilePath, 'utf8')
+                            .trim();
+
+                        const decryptedMsg =
+                            decryptTextSafe(encryptedContent);
+
+                        if (decryptedMsg) {
+                            errorMessage = decryptedMsg;
+                        }
+                    } catch (e) {}
+                }
+
+                console.log(`\n${errorMessage}\n`);
+
+                if (playError) playError();
+
+                isStarting = false;
+                process.exit(1);
+            }
+        }
+
+        sock.ev.on('connection.update', async update => {
+            const { connection, lastDisconnect } = update;
+
+            if (connection === 'connecting') {
+                if (logger) {
+                    logger.info('Connecting to WhatsApp...');
+                }
+            }
+
+            if (connection === 'open') {
+                if (IS_LOGIN_MODE) {
+                    console.log(
+                        chalk.green.bold(
+                            "LOGIN MODE: send the command 'start' in any chat on the ZORO ATTACK number..."
+                        )
+                    );
+
+                    console.log(
+                        chalk.hex('#5865F2').bold('\n[ ZORO ATTACK - READY ]\n')
+                    );
+                } else {
+                    if (logger?.success) {
+                        logger.success(`CONNECTED! [${ACCOUNT_NAME}]`);
+                    } else {
+                        console.log(`CONNECTED! [${ACCOUNT_NAME}]`);
+                    }
+
+                    if (initializePlugins) {
+                        await initializePlugins(
+                            themeData.themeColor
+                        );
+                    }
+
+                    try {
+                        const botJid = jidNormalizedUser(
+                            sock.user.id
+                        );
+
+                        if (
+                            elitePro &&
+                            typeof elitePro.isElite === 'function' &&
+                            !(await elitePro.isElite({
+                                sock,
+                                id: botJid
+                            }))
+                        ) {
+                            console.log(
+                                chalk.yellow(
+                                    `Adding ZORO ATTACK (${botJid}) to Elite...`
+                                )
+                            );
+
+                            await elitePro.addElite({
+                                sock,
+                                ids: [botJid]
+                            });
+                        }
+                    } catch (e) {}
+                }
+            }
+
+            if (connection === 'close') {
+                const statusCode =
+                    lastDisconnect?.error?.output?.statusCode;
+
+                const isLoggedOut =
+                    statusCode === DisconnectReason.loggedOut;
+
+                const isBanned =
+                    statusCode === DisconnectReason.forbidden;
+
+                if (statusCode === 408) {
+                    if (playError) playError();
+
+                    console.log(
+                        chalk.red.bold(
+                            '\n--------------------------------------------------'
+                        )
+                    );
+
+                    console.log(
+                        chalk.bgRed.white.bold(
+                            ' INTERNET CONNECTION LOST (408) '
+                        )
+                    );
+
+                    console.log(
+                        chalk.red(
+                            'ZORO ATTACK stopped due to lack of internet connection.'
+                        )
+                    );
+
+                    console.log(
+                        chalk.red.bold(
+                            '--------------------------------------------------\n'
+                        )
+                    );
+
+                    isStarting = false;
+                    process.exit(1);
+                }
+
+                if (statusCode === 440) {
+                    if (playError) playError();
+
+                    console.log(
+                        chalk.magenta.bold(
+                            '\n--------------------------------------------------'
+                        )
+                    );
+
+                    console.log(
+                        chalk.bgMagenta.white.bold(
+                            ' SECURITY ALERT (440) '
+                        )
+                    );
+
+                    console.log(
+                        chalk.magenta(
+                            'Session conflict detected. If this was not you, revoke the session immediately.'
+                        )
+                    );
+
+                    console.log(
+                        chalk.magenta.bold(
+                            '--------------------------------------------------\n'
+                        )
+                    );
+
+                    isStarting = false;
+                    setTimeout(startBot, 5000);
+                    return;
+                }
+
+                if (isBanned) {
+                    if (playError) playError();
+
+                    console.log(
+                        chalk.red.bold(
+                            '\nACCOUNT BANNED! Type "3" and press Enter to reset.\n'
+                        )
+                    );
+
+                    const rl = readline.createInterface({
+                        input: process.stdin,
+                        output: process.stdout
+                    });
+
+                    rl.question('', async answer => {
+                        if (answer.trim() === '3') {
+                            rl.close();
+                            try {
+                                sock.end(undefined);
+                            } catch (e) {}
+
+                            await delay(1000);
+
+                            try {
+                                await fs.remove(sessionDir);
+                            } catch (e) {}
+
+                            process.send?.('reset');
+                            isStarting = false;
+                            process.exit();
+                        } else {
+                            isStarting = false;
+                            process.exit(0);
+                        }
+                    });
+
+                    return;
+                }
+
+                if (isLoggedOut) {
+                    if (playLogout) playLogout();
+
+                    console.log(
+                        chalk.red.bold(
+                            '\nLogged out. Type "2" and press Enter to reset.\n'
+                        )
+                    );
+
+                    const rl = readline.createInterface({
+                        input: process.stdin,
+                        output: process.stdout
+                    });
+
+                    rl.question('', async answer => {
+                        if (answer.trim() === '2') {
+                            rl.close();
+                            try {
+                                sock.end(undefined);
+                            } catch (e) {}
+
+                            await delay(1000);
+
+                            try {
+                                await fs.remove(sessionDir);
+                            } catch (e) {}
+
+                            process.send?.('reset');
+                            isStarting = false;
+                            process.exit();
+                        } else {
+                            isStarting = false;
+                            process.exit(0);
+                        }
+                    });
+
+                    return;
+                }
+
+                console.log(
+                    chalk.yellow(
+                        `Connection closed (${statusCode ?? 'unknown'}). Reconnecting...`
+                    )
+                );
+
+                isStarting = false;
+                setTimeout(startBot, 3000);
+            }
+        });
+
+        sock.ev.on('messages.upsert', async m => {
+            try {
+                if (IS_LOGIN_MODE) {
+                    if (loginHandler && m.messages?.[0]) {
+                        await loginHandler(sock, m.messages[0]);
+                    }
+                } else {
+                    if (handleMessages) {
+                        await handleMessages(sock, m);
+                    }
+                }
+            } catch (err) {}
+        });
+
+        sock.ev.on('creds.update', saveCreds);
+    } catch (err) {
+        console.error('Startup Error:', err);
+        isStarting = false;
+        setTimeout(startBot, 3000);
+    }
+}
+
+startBot().catch((err) => {
+    console.error('Fatal startup error:', err);
+    isStarting = false;
+    process.exit(1);
+});
